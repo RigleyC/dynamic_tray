@@ -1,57 +1,5 @@
 part of 'tray_surface.dart';
 
-class _TrayMotionCoordinator extends StatefulWidget {
-  const _TrayMotionCoordinator({
-    super.key,
-    required this.controller,
-    required this.motionTheme,
-    required this.geometry,
-    required this.geometryIsMeasured,
-    required this.pages,
-    required this.transition,
-    required this.viewportHeight,
-    required this.keyboardInset,
-    required this.closing,
-    required this.barrierColor,
-    required this.barrierBuilder,
-    required this.contentBuilder,
-    required this.surfaceBuilder,
-  });
-
-  final TrayController controller;
-  final TrayMotionTheme motionTheme;
-  final TrayGeometry geometry;
-  final bool geometryIsMeasured;
-  final List<TrayPage<dynamic>> pages;
-  final TrayPageTransition? transition;
-
-  /// Height of the route viewport the tray is laid out in.
-  final double viewportHeight;
-
-  final double keyboardInset;
-  final bool closing;
-  final Color barrierColor;
-
-  /// Wraps the backdrop, whose color follows the tray's position.
-  final Widget Function(BuildContext, Widget backdrop) barrierBuilder;
-
-  /// Builds the content once per coordinator build. Its parts listen to the
-  /// motions they use, so a frame of motion does not rebuild it.
-  final Widget Function(BuildContext, _TrayMotions) contentBuilder;
-
-  /// Builds the surface around [content]. It runs once per coordinator build;
-  /// the coordinator moves it on every frame without rebuilding it.
-  final Widget Function(
-    BuildContext,
-    Animation<TrayGeometry> geometry,
-    Widget content,
-  )
-  surfaceBuilder;
-
-  @override
-  State<_TrayMotionCoordinator> createState() => _TrayMotionCoordinatorState();
-}
-
 /// The motions page content listens to.
 abstract interface class _TrayMotions {
   /// The page's fade progress, from 0 when hidden to 1 when shown.
@@ -60,15 +8,70 @@ abstract interface class _TrayMotions {
   Animation<TrayGeometry> get geometry;
 }
 
-class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
-    with TickerProviderStateMixin
-    implements _TrayMotions {
+class _TrayMotionState implements _TrayMotions {
+  _TrayMotionState({
+    required this._controller,
+    required TrayMotionTheme motionTheme,
+    required this._vsync,
+    required this._isMounted,
+  }) : _motion = motionTheme {
+    _geometryMotion = MotionController<TrayGeometry>(
+      motion: _motion.geometry,
+      vsync: _vsync,
+      converter: const TrayGeometryMotionConverter(),
+      initialValue: const TrayGeometry(
+        rect: Rect.zero,
+        borderRadius: BorderRadius.zero,
+      ),
+      velocityTracking: const VelocityTracking.off(),
+    );
+    _presentationMotion = SingleMotionController(
+      motion: _motion.route,
+      vsync: _vsync,
+      initialValue: 0,
+      velocityTracking: const VelocityTracking.off(),
+    )..addStatusListener(_handlePresentationStatus);
+    _dragMotion = SingleMotionController(
+      motion: _motion.interactive,
+      vsync: _vsync,
+      velocityTracking: const VelocityTracking.off(),
+    );
+    _surfaceMotion = Listenable.merge([
+      _geometryMotion,
+      _presentationMotion,
+      _dragMotion,
+      _keyboardInset,
+    ]);
+    _controller.backGesture.addListener(_handleBackGesture);
+    _closing = _controller.lifecycle == TrayLifecycle.closing;
+    _pages = _controller.displayedPages;
+    _transition = _controller.transition;
+    _syncPageMotions();
+    // The surface is still out of view while its first layout is measured.
+    if (!_closing) {
+      _presentationMotion.animateTo(1);
+    } else {
+      _completeDismissAfterFrame();
+    }
+  }
+
+  TrayController _controller;
+  TrayMotionTheme _motion;
+  final TickerProvider _vsync;
+  final bool Function() _isMounted;
+
   late final MotionController<TrayGeometry> _geometryMotion;
   late final SingleMotionController _presentationMotion;
   late final SingleMotionController _dragMotion;
   final Map<TrayPage<dynamic>, SingleMotionController> _pageMotions = {};
   final Map<TrayPage<dynamic>, double> _pageTargets = {};
   late final Listenable _surfaceMotion;
+
+  List<TrayPage<dynamic>> _pages = const [];
+  TrayPageTransition? _transition;
+  double _viewportHeight = 0;
+  final ValueNotifier<double> _keyboardInset = ValueNotifier<double>(0);
+  bool _closing = false;
 
   // A page change starts once its incoming page is laid out, and settles once
   // the page motions end.
@@ -81,56 +84,37 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
   double _releaseVelocity = 0;
   bool _receivedFirstMeasurement = false;
   TrayGeometry? _pendingFirstGeometry;
+  TrayGeometry? _lastInputGeometry;
   // Last geometry the motion was sent to. Repeated reports of the same target
   // must not restart the spring.
   TrayGeometry? _geometryTarget;
 
-  TrayMotionTheme get _motion => widget.motionTheme;
-
-  @override
-  void initState() {
-    super.initState();
-    _geometryMotion = MotionController<TrayGeometry>(
-      motion: _motion.geometry,
-      vsync: this,
-      converter: const TrayGeometryMotionConverter(),
-      initialValue: widget.geometry,
-    );
-    _geometryTarget = widget.geometry;
-    _presentationMotion = SingleMotionController(
-      motion: _motion.route,
-      vsync: this,
-      initialValue: 0,
-    )..addStatusListener(_handlePresentationStatus);
-    _dragMotion = SingleMotionController(
-      motion: _motion.interactive,
-      vsync: this,
-    );
-    _surfaceMotion = Listenable.merge([
-      _geometryMotion,
-      _presentationMotion,
-      _dragMotion,
-    ]);
-    widget.controller.backGesture.addListener(_handleBackGesture);
-    _syncPageMotions();
-    // The surface is still out of view while its first layout is measured.
-    if (!widget.closing) {
-      _presentationMotion.animateTo(1);
-    } else {
-      _completeDismissAfterFrame();
+  void update({
+    required TrayController controller,
+    required TrayMotionTheme motionTheme,
+    required TrayGeometry geometry,
+    required bool geometryIsMeasured,
+    required List<TrayPage<dynamic>> pages,
+    required TrayPageTransition? transition,
+    required double viewportHeight,
+    required double keyboardInset,
+    required bool closing,
+  }) {
+    if (_controller != controller) {
+      _controller.backGesture.removeListener(_handleBackGesture);
+      _controller = controller;
+      _controller.backGesture.addListener(_handleBackGesture);
     }
-  }
+    _motion = motionTheme;
+    _viewportHeight = viewportHeight;
+    final oldKeyboardInset = _keyboardInset.value;
+    _keyboardInset.value = keyboardInset;
 
-  @override
-  void didUpdateWidget(covariant _TrayMotionCoordinator oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.backGesture.removeListener(_handleBackGesture);
-      widget.controller.backGesture.addListener(_handleBackGesture);
-    }
-    if (!oldWidget.closing && widget.closing) {
+    final wasClosing = _closing;
+    _closing = closing;
+    if (!wasClosing && closing) {
       _dragging = false;
-      if (_presentationMotion.value <= 0.001) {
+      if (_presentationMotion.value <= 0) {
         _completeDismissAfterFrame();
       } else {
         // A fling that closes the tray keeps its speed.
@@ -145,27 +129,34 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
     }
     // A close can begin before the first measurement arrives. That late
     // measurement must not reopen the tray.
-    if (widget.closing) {
+    if (closing) {
       return;
     }
-    final pageSequenceChanged = !_samePageSequence(
-      oldWidget.pages,
-      widget.pages,
-    );
-    final transitionChanged = oldWidget.transition?.id != widget.transition?.id;
-    if (widget.geometry != oldWidget.geometry &&
-        widget.geometry != _geometryTarget &&
-        (!pageSequenceChanged || widget.geometryIsMeasured)) {
+
+    final oldPages = _pages;
+    final oldTransition = _transition;
+    _pages = pages;
+    _transition = transition;
+
+    final pageSequenceChanged = !_samePageSequence(oldPages, pages);
+    final transitionChanged = oldTransition?.id != transition?.id;
+    final inputGeometryChanged = _lastInputGeometry != geometry;
+    _lastInputGeometry = geometry;
+    if (_geometryTarget == null) {
+      _snapGeometry(geometry);
+    } else if (inputGeometryChanged &&
+        geometry != _geometryTarget &&
+        (!pageSequenceChanged || geometryIsMeasured)) {
       // The keyboard animates on the system side and the tray follows it on
       // each frame, so a keyboard-only change snaps instead of lagging behind.
       final keyboardOnlyChange =
-          oldWidget.keyboardInset != widget.keyboardInset &&
+          oldKeyboardInset != keyboardInset &&
           !transitionChanged &&
           !pageSequenceChanged;
       if (_receivedFirstMeasurement && !keyboardOnlyChange) {
-        _animateGeometryTo(widget.geometry);
+        _animateGeometryTo(geometry);
       } else {
-        _snapGeometry(widget.geometry);
+        _snapGeometry(geometry);
       }
     }
     if (transitionChanged || pageSequenceChanged) {
@@ -180,16 +171,26 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
   @override
   Animation<TrayGeometry> get geometry => _geometryMotion;
 
-  @override
+  void updateKeyboardInset(double keyboardInset, TrayGeometry? geometry) {
+    final changed = _keyboardInset.value != keyboardInset;
+    if (changed) {
+      _keyboardInset.value = keyboardInset;
+    }
+    if (_closing || geometry == null) return;
+    if (_geometryTarget == null || geometry != _geometryTarget) {
+      _snapGeometry(geometry);
+    }
+  }
+
   void dispose() {
-    widget.controller.backGesture.removeListener(_handleBackGesture);
+    _controller.backGesture.removeListener(_handleBackGesture);
+    _keyboardInset.dispose();
     _geometryMotion.dispose();
     _presentationMotion.dispose();
     _dragMotion.dispose();
     for (final motion in _pageMotions.values) {
       motion.dispose();
     }
-    super.dispose();
   }
 
   void _animateGeometryTo(TrayGeometry geometry) {
@@ -208,7 +209,7 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
   /// Starting a motion here is safe: Motor starts at the current value and
   /// does not notify listeners until its first tick.
   void reportMeasuredGeometry(TrayGeometry geometry) {
-    if (!mounted || widget.closing) return;
+    if (!_isMounted() || _closing) return;
     if (!_receivedFirstMeasurement || _pendingFirstGeometry != null) {
       // The tray is still out of view, so the first size snaps. Setting the
       // value notifies listeners, which must not happen during layout.
@@ -219,7 +220,7 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
         final pending = _pendingFirstGeometry;
         _pendingFirstGeometry = null;
         _receivedFirstMeasurement = true;
-        if (mounted && !widget.closing && pending != null) {
+        if (_isMounted() && !_closing && pending != null) {
           _snapGeometry(pending);
         }
       });
@@ -235,7 +236,7 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
   /// Starting the motion here, in the same frame, keeps the first frame of the
   /// change from being an idle one.
   void pageLaidOut(TrayPage<dynamic> page) {
-    final transition = widget.transition;
+    final transition = _transition;
     if (transition == null ||
         !identical(transition.incoming, page) ||
         _startedTransitionId == transition.id) {
@@ -258,14 +259,11 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
   }
 
   void _handlePresentationStatus(AnimationStatus status) {
-    // Motor reports a return to 0 as completed when 0 was not the initial
-    // value, so the value decides which end was reached.
-    if (!mounted || status.isAnimating) return;
-    final value = _presentationMotion.value;
-    if (widget.closing && value <= 0.001) {
+    if (!_isMounted() || status.isAnimating) return;
+    if (_closing && status == AnimationStatus.dismissed) {
       _completeDismissAfterFrame();
-    } else if (value >= 0.999) {
-      widget.controller.markOpen();
+    } else if (!_closing && status == AnimationStatus.completed) {
+      _controller.markOpen();
     }
   }
 
@@ -273,23 +271,22 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
     if (_dismissCompleted) return;
     _dismissCompleted = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) widget.controller.completeDismissAnimation();
+      if (_isMounted()) _controller.completeDismissAnimation();
     });
   }
 
   void _syncPageMotions() {
-    final transition = widget.transition;
-    final retainedPages = widget.pages.toSet();
+    final transition = _transition;
+    final retainedPages = _pages.toSet();
     for (final page in retainedPages) {
       if (_pageMotions.containsKey(page)) continue;
       _pageTargets[page] = 0;
       _pageMotions[page] = SingleMotionController(
         motion: _motion.effects,
-        vsync: this,
+        vsync: _vsync,
         // The first page is already present when the tray opens. Only later
         // page changes fade.
-        initialValue:
-            transition == null && identical(page, widget.controller.currentPage)
+        initialValue: transition == null && identical(page, _controller.currentPage)
             ? 1
             : 0,
       )..addStatusListener(_handlePageMotionStatus);
@@ -304,10 +301,10 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
       return;
     }
     for (final MapEntry(key: page, value: motion) in _pageMotions.entries) {
-      final target = identical(page, widget.controller.currentPage) ? 1.0 : 0.0;
+      final target = identical(page, _controller.currentPage) ? 1.0 : 0.0;
       if (_pageTargets[page] == target) continue;
       _pageTargets[page] = target;
-      if ((motion.value - target).abs() < 0.001 && !motion.isAnimating) {
+      if (motion.value == target && !motion.isAnimating) {
         continue;
       }
       motion.motion = target == 1 ? _motion.effects : _motion.effectsExit;
@@ -324,7 +321,7 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
   // destination live in the same content space, so they hand over without a
   // jump, and the next navigation does not wait for the height spring.
   void _trySettleTransition() {
-    final transitionId = widget.transition?.id;
+    final transitionId = _transition?.id;
     if (transitionId == null ||
         _startedTransitionId != transitionId ||
         _settledTransitionId == transitionId ||
@@ -335,7 +332,7 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
     // Status listeners and layout callbacks run mid-frame; the controller
     // notifies its listeners, so it waits for the frame to end.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) widget.controller.completePageTransition(transitionId);
+      if (_isMounted()) _controller.completePageTransition(transitionId);
     });
   }
 
@@ -350,10 +347,10 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
     // below the visible area.
     MeasuredTrayTravel(:final hiddenGap) => math.max(
       0.0,
-      widget.viewportHeight +
+      _viewportHeight +
           hiddenGap -
           _geometryMotion.value.rect.top +
-          widget.keyboardInset,
+          _keyboardInset.value,
     ),
   };
 
@@ -365,7 +362,7 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
   /// Moves the tray down by [delta] (up when negative), never above its
   /// resting position, and returns the part of [delta] it used.
   double dragBy(double delta) {
-    if (widget.closing) return 0;
+    if (_closing) return 0;
     if (!_dragging) {
       _dragging = true;
       _dragMotion.stop(canceled: true);
@@ -385,7 +382,7 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
       // The close keeps the release speed. close returns false while another
       // route covers the tray, and then the tray springs back.
       _releaseVelocity = math.max(0.0, velocity);
-      if (widget.controller.close()) return;
+      if (_controller.close()) return;
       _releaseVelocity = 0;
     }
     _dragMotion.motion = _motion.interactive;
@@ -396,13 +393,13 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
   // closes or pops it; cancel springs it back. A commit that closes the tray
   // keeps the offset, so the close continues from where the gesture left.
   void _handleBackGesture() {
-    final progress = widget.controller.backGesture.value;
+    final progress = _controller.backGesture.value;
     if (progress != null) {
       _dragMotion.stop(canceled: true);
       _dragMotion.value = progress * _geometryMotion.value.rect.height;
       return;
     }
-    if (widget.controller.lifecycle == TrayLifecycle.closing) return;
+    if (_controller.lifecycle == TrayLifecycle.closing) return;
     _dragMotion.motion = _motion.interactive;
     _dragMotion.animateTo(0);
   }
@@ -414,26 +411,25 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
     return travel <= 0 ? 1 : (1 - hidden / travel).clamp(0.0, 1.0);
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final surface = widget.surfaceBuilder(
-      context,
-      _geometryMotion,
-      widget.contentBuilder(context, this),
-    );
+  Widget buildStack({
+    required BuildContext context,
+    required Color barrierColor,
+    required Widget Function(BuildContext, Widget backdrop) barrierBuilder,
+    required Widget surface,
+  }) {
     return Stack(
       fit: StackFit.expand,
       children: [
         Positioned.fill(
-          child: widget.barrierBuilder(
+          child: barrierBuilder(
             context,
             // The position goes into the backdrop alpha. An Opacity here
             // would composite a full-screen layer on every frame.
             AnimatedBuilder(
               animation: _surfaceMotion,
               builder: (context, _) => ColoredBox(
-                color: widget.barrierColor.withValues(
-                  alpha: widget.barrierColor.a * _shownFraction,
+                color: barrierColor.withValues(
+                  alpha: barrierColor.a * _shownFraction,
                 ),
               ),
             ),
@@ -453,7 +449,7 @@ class _TrayMotionCoordinatorState extends State<_TrayMotionCoordinator>
                   0,
                   _travel * (1 - presentation) +
                       _dragMotion.value -
-                      widget.keyboardInset,
+                      _keyboardInset.value,
                 ),
                 child: surface,
               ),

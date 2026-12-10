@@ -15,6 +15,7 @@ import 'tray_geometry.dart';
 import 'tray_handle.dart';
 import 'tray_motion_theme.dart';
 import 'tray_page.dart';
+import 'tray_pop_scope.dart';
 import 'tray_restoration.dart';
 import 'tray_shared_element.dart';
 import 'tray_theme.dart';
@@ -66,26 +67,31 @@ abstract final class _TrayChrome {
       top + bottom + (hasFooter ? footer : 0);
 }
 
-class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
+class _TraySurfaceState extends State<TraySurface>
+    with RestorationMixin, TickerProviderStateMixin {
   // The last size the current page reported. A page that has not been laid out
   // yet sizes the tray with it, so the tray does not collapse while it builds.
   Size _lastMeasuredSize = Size.zero;
-  final Map<TrayPage<dynamic>, Size> _contentSizes = {};
   // Built once per page. The tray rebuilds on each controller change and on
   // each MediaQuery change, such as the keyboard, and the page builders must
   // not run again for those.
-  final Map<TrayPage<dynamic>, Widget> _pageWidgets = {};
-  final Map<TrayPage<dynamic>, Widget?> _footers = {};
+  final Map<TrayPage<dynamic>, _TrayPageEntryState> _pageStates = {};
   // The stack that holds the pages and the shared-element flights. Its
   // coordinates ignore the surface's offset and drag, so flights measured here
   // move with the tray.
   final GlobalKey _contentStackKey = GlobalKey();
   final TraySharedElementRegistry _sharedElementRegistry =
       TraySharedElementRegistry();
-  final GlobalKey<_TrayMotionCoordinatorState> _visualMotionKey =
-      GlobalKey<_TrayMotionCoordinatorState>();
+  late final _TrayMotionState _motionState;
   late final TrayRestorableSnapshot _restorableSnapshot =
       TrayRestorableSnapshot(widget.controller.restorationSnapshot);
+  final ValueNotifier<double> _maxContentHeight = ValueNotifier<double>(0);
+  EdgeInsets _viewInsets = EdgeInsets.zero;
+  Size _viewportSize = Size.zero;
+  EdgeInsets _padding = EdgeInsets.zero;
+  BorderRadius? _displayCornerRadii;
+  double _chromeHeight = 0;
+  bool _hasLayoutMetrics = false;
   bool _applyingRestoration = false;
   bool _restorationRegistered = false;
 
@@ -95,6 +101,12 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
   @override
   void initState() {
     super.initState();
+    _motionState = _TrayMotionState(
+      controller: widget.controller,
+      motionTheme: widget.motionTheme,
+      vsync: this,
+      isMounted: () => mounted,
+    );
     widget.controller.addListener(_handleControllerChanged);
     // Safety net for apps that did not call warmUpTrayDeviceCorners during
     // startup. Never followed by a setState: a tray opened before it resolves
@@ -126,12 +138,12 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
     }
     final retainedPages = widget.controller.displayedPages.toSet();
     final transition = widget.controller.transition;
-    _contentSizes.removeWhere((page, _) => !retainedPages.contains(page));
-    _pageWidgets.removeWhere((page, _) => !retainedPages.contains(page));
-    _footers.removeWhere((page, _) => !retainedPages.contains(page));
+    _pageStates.removeWhere((page, _) => !retainedPages.contains(page));
     if (transition != null) {
       // Runs before any frame moves the outgoing page, so its rect is at rest.
       _sharedElementRegistry.beginTransition(transition);
+    } else {
+      _sharedElementRegistry.endTransition();
     }
   }
 
@@ -141,18 +153,28 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_handleControllerChanged);
       widget.controller.addListener(_handleControllerChanged);
-      _pageWidgets.clear();
-      _footers.clear();
+      for (final state in _pageStates.values) {
+        state
+          ..widget = null
+          ..hasFooter = false
+          ..footer = null;
+      }
     }
     if (oldWidget.footer != widget.footer ||
         oldWidget.footerBuilder != widget.footerBuilder) {
-      _footers.clear();
+      for (final state in _pageStates.values) {
+        state
+          ..hasFooter = false
+          ..footer = null;
+      }
     }
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_handleControllerChanged);
+    _maxContentHeight.dispose();
+    _motionState.dispose();
     _sharedElementRegistry.dispose();
     super.dispose();
   }
@@ -171,42 +193,129 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
     return Rect.fromPoints(topLeft, bottomRight);
   }
 
-  /// Runs during layout, each time the current page reports a new size.
-  void _handlePageLaidOut(
+  _TrayPageEntryState _pageStateFor(TrayPage<dynamic> page) =>
+      _pageStates.putIfAbsent(page, _TrayPageEntryState.new);
+
+  TrayLayoutContext _layoutContextFor(EdgeInsets viewInsets) => TrayLayoutContext(
+    size: _viewportSize,
+    padding: _padding,
+    viewInsets: viewInsets,
+    displayCornerRadii: _displayCornerRadii,
+  );
+
+  double _computeMaxContentHeight(
+    TrayLayoutContext layoutContext,
+    double chromeHeight,
+  ) {
+    // The tallest content the tray can hold. A bounded page always takes it,
+    // and an auto page scrolls past it. A resolver that does not cap the
+    // height must not make the tray taller than the viewport.
+    return math.max(
+      0.0,
+      math.min(
+            widget.geometryResolver
+                .resolve(layoutContext, const Size(0, double.infinity))
+                .rect
+                .height,
+            layoutContext.size.height,
+          ) -
+          chromeHeight,
+    );
+  }
+
+  TrayGeometry _geometryFor(
+    TrayLayoutContext layoutContext,
+    double maxContentHeight,
+    double chromeHeight,
     TrayPage<dynamic> page,
     Size size,
-    TrayGeometry geometry,
   ) {
+    return widget.geometryResolver.resolve(
+      layoutContext,
+      Size(
+        size.width,
+        (page.layout == TrayPageLayout.bounded
+                ? maxContentHeight
+                : size.height) +
+            chromeHeight,
+      ),
+    );
+  }
+
+  void _handleViewInsetsChanged(EdgeInsets viewInsets) {
+    if (_viewInsets == viewInsets) return;
+    _viewInsets = viewInsets;
+    final keyboardInset = math.max(0.0, viewInsets.bottom);
+    if (!_hasLayoutMetrics) {
+      _motionState.updateKeyboardInset(keyboardInset, null);
+      return;
+    }
+    final layoutContext = _layoutContextFor(viewInsets);
+    final maxContentHeight = _computeMaxContentHeight(
+      layoutContext,
+      _chromeHeight,
+    );
+    if (_maxContentHeight.value != maxContentHeight) {
+      _maxContentHeight.value = maxContentHeight;
+    }
+    final currentPage = widget.controller.currentPage;
+    final measuredSize =
+        _pageStates[currentPage]?.measuredSize ?? _lastMeasuredSize;
+    final geometry = _geometryFor(
+      layoutContext,
+      maxContentHeight,
+      _chromeHeight,
+      currentPage,
+      measuredSize,
+    );
+    _motionState.updateKeyboardInset(keyboardInset, geometry);
+  }
+
+  /// Runs during layout, each time the current page reports a new size.
+  void _handlePageLaidOut(TrayPage<dynamic> page, Size size) {
     if (!mounted || !identical(widget.controller.currentPage, page)) {
       return;
     }
-    final coordinator = _visualMotionKey.currentState;
-    coordinator?.pageLaidOut(page);
-    _contentSizes[page] = size;
+    _motionState.pageLaidOut(page);
+    _pageStateFor(page).measuredSize = size;
     _lastMeasuredSize = size;
-    coordinator?.reportMeasuredGeometry(geometry);
+    final layoutContext = _layoutContextFor(_viewInsets);
+    final maxContentHeight = _computeMaxContentHeight(
+      layoutContext,
+      _chromeHeight,
+    );
+    final geometry = _geometryFor(
+      layoutContext,
+      maxContentHeight,
+      _chromeHeight,
+      page,
+      size,
+    );
+    _motionState.reportMeasuredGeometry(geometry);
   }
 
   void _updateDrag(DragUpdateDetails details) {
-    _visualMotionKey.currentState?.dragBy(details.primaryDelta ?? 0);
+    _motionState.dragBy(details.primaryDelta ?? 0);
   }
 
   void _endDrag(DragEndDetails details) {
-    _visualMotionKey.currentState?.endDrag(details.primaryVelocity ?? 0);
+    _motionState.endDrag(details.primaryVelocity ?? 0);
   }
 
-  void _cancelDrag() => _visualMotionKey.currentState?.endDrag(0);
+  void _cancelDrag() => _motionState.endDrag(0);
 
   Widget _pageWidgetFor(BuildContext context, TrayPage<dynamic> page) {
-    return _pageWidgets.putIfAbsent(
-      page,
-      () => KeyedSubtree(key: ObjectKey(page), child: page.builder(context)),
+    final state = _pageStateFor(page);
+    return state.widget ??= KeyedSubtree(
+      key: ObjectKey(page),
+      child: page.builder(context),
     );
   }
 
   Widget? _footerFor(BuildContext context, TrayPage<dynamic> page) {
-    if (_footers.containsKey(page)) {
-      return _footers[page];
+    final state = _pageStateFor(page);
+    if (state.hasFooter) {
+      return state.footer;
     }
     final footer = page.hideFooter
         ? null
@@ -214,7 +323,9 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
               page.footer ??
               widget.footerBuilder?.call(context) ??
               widget.footer;
-    _footers[page] = footer;
+    state
+      ..hasFooter = true
+      ..footer = footer;
     return footer;
   }
 
@@ -226,126 +337,145 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: widget.controller,
-      builder: (context, _) {
-        return LayoutBuilder(
-          builder: (context, constraints) {
-            // MediaQuery.of listens to every aspect, so a text scale change
-            // would rebuild the tray. Read only the aspects it uses.
-            final viewInsets = MediaQuery.viewInsetsOf(context);
-            final layoutContext = TrayLayoutContext(
-              size: constraints.biggest,
-              padding: MediaQuery.paddingOf(context),
-              viewInsets: viewInsets,
-              displayCornerRadii:
+    return _KeyboardInsetObserver(
+      onViewInsetsChanged: _handleViewInsetsChanged,
+      child: AnimatedBuilder(
+        animation: widget.controller,
+        builder: (context, _) {
+          return LayoutBuilder(
+            builder: (context, constraints) {
+              // MediaQuery.of listens to every aspect, so a text scale change
+              // would rebuild the tray. Read only the aspects it uses, while
+              // viewInsets is isolated above so keyboard frames do not rebuild.
+              _viewportSize = constraints.biggest;
+              _padding = MediaQuery.paddingOf(context);
+              _displayCornerRadii =
                   trayDeviceCornerRadii ??
-                  MediaQuery.displayCornerRadiiOf(context),
-            );
-            final currentPage = widget.controller.currentPage;
-            final footer = _footerFor(context, currentPage);
-            final chromeHeight = _TrayChrome.height(hasFooter: footer != null);
-            // The tallest content the tray can hold. A bounded page always
-            // takes it, and an auto page scrolls past it. A resolver that does
-            // not cap the height must not make the tray taller than the
-            // viewport.
-            final maxContentHeight = math.max(
-              0.0,
-              math.min(
-                    widget.geometryResolver
-                        .resolve(layoutContext, const Size(0, double.infinity))
-                        .rect
-                        .height,
-                    layoutContext.size.height,
-                  ) -
-                  chromeHeight,
-            );
-            TrayGeometry geometryFor(TrayPage<dynamic> page, Size size) =>
-                widget.geometryResolver.resolve(
-                  layoutContext,
-                  Size(
-                    size.width,
-                    (page.layout == TrayPageLayout.bounded
-                            ? maxContentHeight
-                            : size.height) +
-                        chromeHeight,
-                  ),
-                );
-            final geometry = geometryFor(
-              currentPage,
-              _contentSizes[currentPage] ?? _lastMeasuredSize,
-            );
-            final pages = widget.controller.displayedPages;
-            final transition = widget.controller.transition;
-            final layout = _TrayContentLayout(
-              currentPage: currentPage,
-              transition: transition,
-              // Hidden intrinsic pages are laid out at the resting content
-              // height, so they do not follow the animation.
-              restingHeight: math.max(0.0, geometry.rect.height - chromeHeight),
-              maxContentHeight: maxContentHeight,
-              geometryFor: geometryFor,
-            );
-            // Theme lookups run once per surface build, not once per frame.
-            final surfaceColor =
-                widget.surfaceColor ?? traySurfaceColorOf(context);
-            final textStyle = trayTextStyleOf(context);
+                  MediaQuery.displayCornerRadiiOf(context);
+              final currentPage = widget.controller.currentPage;
+              final footer = _footerFor(context, currentPage);
+              final chromeHeight = _TrayChrome.height(
+                hasFooter: footer != null,
+              );
+              _chromeHeight = chromeHeight;
+              _hasLayoutMetrics = true;
 
-            return ListenableBuilder(
-              listenable: _sharedElementRegistry,
-              builder: (context, _) => _TrayMotionCoordinator(
-                key: _visualMotionKey,
-                controller: widget.controller,
-                motionTheme: widget.motionTheme,
-                geometry: geometry,
-                geometryIsMeasured: _contentSizes.containsKey(currentPage),
-                pages: pages,
+              final layoutContext = _layoutContextFor(_viewInsets);
+              final maxContentHeight = _computeMaxContentHeight(
+                layoutContext,
+                chromeHeight,
+              );
+              if (_maxContentHeight.value != maxContentHeight) {
+                _maxContentHeight.value = maxContentHeight;
+              }
+              final geometry = _geometryFor(
+                layoutContext,
+                maxContentHeight,
+                chromeHeight,
+                currentPage,
+                _pageStates[currentPage]?.measuredSize ?? _lastMeasuredSize,
+              );
+              final pages = widget.controller.displayedPages;
+              final transition = widget.controller.transition;
+              final layout = _TrayContentLayout(
+                currentPage: currentPage,
                 transition: transition,
-                viewportHeight: layoutContext.size.height,
-                keyboardInset: math.max(0.0, viewInsets.bottom),
-                closing: widget.controller.lifecycle == TrayLifecycle.closing,
-                barrierColor: widget.barrierColor,
-                barrierBuilder: _buildBarrier,
-                contentBuilder: (context, motions) => Stack(
-                  key: _contentStackKey,
-                  children: [
-                    Positioned.fill(
-                      top: _TrayChrome.top,
-                      bottom: chromeHeight - _TrayChrome.top,
-                      child: ScrollConfiguration(
-                        behavior: _trayScrollBehavior(context),
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            for (final page in pages)
-                              _buildPageLayer(
-                                page,
-                                _pageWidgetFor(context, page),
-                                motions,
-                                layout,
+                // Hidden intrinsic pages are laid out at the resting content
+                // height, so they do not follow the animation.
+                restingHeight: math.max(
+                  0.0,
+                  geometry.rect.height - chromeHeight,
+                ),
+              );
+              final targetWidth = geometry.rect.width;
+              // Theme lookups run once per surface build, not once per frame.
+              final surfaceColor =
+                  widget.surfaceColor ?? traySurfaceColorOf(context);
+              final textStyle = trayTextStyleOf(context);
+
+              return ListenableBuilder(
+                listenable: _sharedElementRegistry,
+                builder: (context, _) {
+                  _motionState.update(
+                    controller: widget.controller,
+                    motionTheme: widget.motionTheme,
+                    geometry: geometry,
+                    geometryIsMeasured:
+                        _pageStates[currentPage]?.measuredSize != null,
+                    pages: pages,
+                    transition: transition,
+                    viewportHeight: layoutContext.size.height,
+                    keyboardInset: math.max(0.0, _viewInsets.bottom),
+                    closing:
+                        widget.controller.lifecycle == TrayLifecycle.closing,
+                  );
+                  final content = Stack(
+                    key: _contentStackKey,
+                    children: [
+                      Positioned.fill(
+                        top: _TrayChrome.top,
+                        bottom: chromeHeight - _TrayChrome.top,
+                        child: ScrollConfiguration(
+                          behavior: _trayScrollBehavior(context),
+                          child: ClipRect(
+                            child: ValueListenableBuilder<double>(
+                              valueListenable: _maxContentHeight,
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  for (final page in pages)
+                                    _buildPageLayer(
+                                      page,
+                                      _pageWidgetFor(context, page),
+                                      _motionState,
+                                      layout,
+                                    ),
+                                ],
                               ),
-                          ],
+                              builder: (context, maxContentHeight, pageStack) {
+                                // Keep pages at stable target constraints so
+                                // height springs clip without relayouting children.
+                                return OverflowBox(
+                                  alignment: Alignment.topCenter,
+                                  minWidth: targetWidth,
+                                  maxWidth: targetWidth,
+                                  minHeight: maxContentHeight,
+                                  maxHeight: maxContentHeight,
+                                  child: pageStack,
+                                );
+                              },
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                    if (transition != null)
-                      Positioned.fill(
-                        child: _buildSharedElementFlights(transition, motions),
-                      ),
-                  ],
-                ),
-                surfaceBuilder: (context, geometry, content) => _buildSurface(
-                  geometry: geometry,
-                  content: content,
-                  footer: footer,
-                  surfaceColor: surfaceColor,
-                  textStyle: textStyle,
-                ),
-              ),
-            );
-          },
-        );
-      },
+                      if (transition != null)
+                        Positioned.fill(
+                          child: _buildSharedElementFlights(
+                            transition,
+                            _motionState,
+                          ),
+                        ),
+                    ],
+                  );
+                  final surface = _buildSurface(
+                    geometry: _motionState.geometry,
+                    content: content,
+                    footer: footer,
+                    surfaceColor: surfaceColor,
+                    textStyle: textStyle,
+                  );
+                  return _motionState.buildStack(
+                    context: context,
+                    barrierColor: widget.barrierColor,
+                    barrierBuilder: _buildBarrier,
+                    surface: surface,
+                  );
+                },
+              );
+            },
+          );
+        },
+      ),
     );
   }
 
@@ -360,7 +490,7 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
       _scrollBehaviorSource = source;
       _scrollBehavior = source.copyWith(
         physics: _TrayScrollPhysics(
-          _visualMotionKey,
+          _motionState,
           parent: source.getScrollPhysics(context),
         ),
       );
@@ -380,24 +510,28 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
     Widget child = Padding(
       padding: const EdgeInsets.symmetric(horizontal: _TrayChrome.horizontal),
       child: page.layout == TrayPageLayout.auto
-          ? TrayAutoScroll(
-              maxHeight: layout.maxContentHeight,
+          ? ValueListenableBuilder<double>(
+              valueListenable: _maxContentHeight,
               child: pageWidget,
+              builder: (context, maxContentHeight, child) =>
+                  TrayAutoScroll(maxHeight: maxContentHeight, child: child!),
             )
           : pageWidget,
     );
-    child = TraySharedElementScope(
-      registry: _sharedElementRegistry,
-      page: page,
-      current: current,
-      transition: transition,
-      toLocalRect: _toLocalRect,
-      child: child,
+    child = TrayEntryScope(
+      isCurrent: current,
+      child: TraySharedElementScope(
+        registry: _sharedElementRegistry,
+        page: page,
+        current: current,
+        transition: transition,
+        toLocalRect: _toLocalRect,
+        child: child,
+      ),
     );
     child = TraySizeObserver(
       enabled: current,
-      onSizeChanged: (size) =>
-          _handlePageLaidOut(page, size, layout.geometryFor(page, size)),
+      onSizeChanged: (size) => _handlePageLaidOut(page, size),
       // The fade and scale below change on every frame of a page change. The
       // boundary keeps them from repainting the page itself.
       child: RepaintBoundary(child: child),
@@ -434,6 +568,9 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
               child: Opacity(
                 opacity: value,
                 child: Transform.scale(
+                  alignment: isBounded
+                      ? Alignment.center
+                      : Alignment.topCenter,
                   scale: scales ? pageScale + (1 - pageScale) * value : 1,
                   child: child,
                 ),
@@ -445,8 +582,9 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
           left: 0,
           right: 0,
           top: 0,
+          bottom: isBounded ? 0 : null,
           height: isBounded
-              ? layout.maxContentHeight
+              ? null
               : visible
               ? null
               : layout.restingHeight,
@@ -471,13 +609,21 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
         return Stack(
           children: [
             for (final match in _sharedElementRegistry.matches(transition))
-              Positioned.fromRect(
-                key: ValueKey<(int, Object)>((transition.id, match.tag)),
-                rect:
+              () {
+                final rect =
                     Rect.lerp(match.outgoingRect, match.incomingRect, value) ??
-                    match.incomingRect,
-                child: IgnorePointer(child: _flightChild(context, match)),
-              ),
+                    match.incomingRect;
+                _sharedElementRegistry.recordFlightRect(
+                  transition.id,
+                  match.tag,
+                  rect,
+                );
+                return Positioned.fromRect(
+                  key: ValueKey<(int, Object)>((transition.id, match.tag)),
+                  rect: rect,
+                  child: IgnorePointer(child: _flightChild(context, match)),
+                );
+              }(),
           ],
         );
       },
@@ -583,21 +729,54 @@ class _TraySurfaceState extends State<TraySurface> with RestorationMixin {
   }
 }
 
+/// Cached per-page build and layout state for [_TraySurfaceState].
+class _TrayPageEntryState {
+  Widget? widget;
+  bool hasFooter = false;
+  Widget? footer;
+  Size? measuredSize;
+}
+
 /// What every page layer needs from one surface build.
 class _TrayContentLayout {
   const _TrayContentLayout({
     required this.currentPage,
     required this.transition,
     required this.restingHeight,
-    required this.maxContentHeight,
-    required this.geometryFor,
   });
 
   final TrayPage<dynamic> currentPage;
   final TrayPageTransition? transition;
   final double restingHeight;
-  final double maxContentHeight;
-  final TrayGeometry Function(TrayPage<dynamic>, Size) geometryFor;
+}
+
+/// Isolates [MediaQuery.viewInsetsOf] so keyboard animation frames update
+/// listeners without rebuilding [TraySurface] or [child].
+class _KeyboardInsetObserver extends StatefulWidget {
+  const _KeyboardInsetObserver({
+    required this.onViewInsetsChanged,
+    required this.child,
+  });
+
+  final ValueChanged<EdgeInsets> onViewInsetsChanged;
+  final Widget child;
+
+  @override
+  State<_KeyboardInsetObserver> createState() => _KeyboardInsetObserverState();
+}
+
+class _KeyboardInsetObserverState extends State<_KeyboardInsetObserver> {
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    widget.onViewInsetsChanged(MediaQuery.viewInsetsOf(context));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    MediaQuery.viewInsetsOf(context);
+    return widget.child;
+  }
 }
 
 /// Hands vertical drags between a scroll view in the tray and the tray.
@@ -607,13 +786,13 @@ class _TrayContentLayout {
 /// scrolls, like a bottom sheet. Content that fits does not take drags, so
 /// the tray gets them.
 class _TrayScrollPhysics extends ScrollPhysics {
-  const _TrayScrollPhysics(this.coordinator, {super.parent});
+  const _TrayScrollPhysics(this.motionState, {super.parent});
 
-  final GlobalKey<_TrayMotionCoordinatorState> coordinator;
+  final _TrayMotionState motionState;
 
   @override
   _TrayScrollPhysics applyTo(ScrollPhysics? ancestor) =>
-      _TrayScrollPhysics(coordinator, parent: buildParent(ancestor));
+      _TrayScrollPhysics(motionState, parent: buildParent(ancestor));
 
   @override
   bool shouldAcceptUserOffset(ScrollMetrics position) =>
@@ -622,18 +801,18 @@ class _TrayScrollPhysics extends ScrollPhysics {
 
   @override
   double applyPhysicsToUserOffset(ScrollMetrics position, double offset) {
-    final tray = coordinator.currentState;
-    if (tray == null) return super.applyPhysicsToUserOffset(position, offset);
     // A positive offset is a pull down. The content scrolls back to its top
     // edge first, then the tray takes the rest.
     final double toTray;
     if (offset > 0) {
       final toTop = math.max(0.0, position.pixels - position.minScrollExtent);
-      toTray = tray.dragOffset > 0 ? offset : math.max(0.0, offset - toTop);
+      toTray = motionState.dragOffset > 0
+          ? offset
+          : math.max(0.0, offset - toTop);
     } else {
-      toTray = tray.dragOffset > 0 ? offset : 0.0;
+      toTray = motionState.dragOffset > 0 ? offset : 0.0;
     }
-    final used = toTray == 0 ? 0.0 : tray.dragBy(toTray);
+    final used = toTray == 0 ? 0.0 : motionState.dragBy(toTray);
     return super.applyPhysicsToUserOffset(position, offset - used);
   }
 
@@ -642,11 +821,10 @@ class _TrayScrollPhysics extends ScrollPhysics {
     ScrollMetrics position,
     double velocity,
   ) {
-    final tray = coordinator.currentState;
-    if (tray != null && tray.isDragging) {
-      final trayMoved = tray.dragOffset > 0;
+    if (motionState.isDragging) {
+      final trayMoved = motionState.dragOffset > 0;
       // Scroll velocity is positive upward, tray velocity downward.
-      tray.endDrag(-velocity);
+      motionState.endDrag(-velocity);
       // A release with the tray pulled down belongs to the tray.
       if (trayMoved) return null;
     }

@@ -30,8 +30,8 @@ context.tray.close('saved');
 that page, and with a tray already open and on screen it pushes the page into
 it. A shared helper can therefore call `openTray` without knowing where it
 runs. A call that cannot be honored completes with `null` right away: the tray
-is still opening or closing, another route covers it, or it is moving between
-pages. `showTray` is the low-level call that only ever creates a tray. A page
+is still opening or closing, or another route covers it. `showTray` is the
+low-level call that only ever creates a tray. A page
 that can also be shown outside a tray asks `context.maybeTray` and gets the
 controller or `null`, instead of the asserting `context.tray`.
 

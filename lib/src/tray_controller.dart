@@ -21,6 +21,7 @@ class TrayController extends ChangeNotifier {
 
   final List<_TrayEntry<dynamic>> _entries = [];
   final List<TrayPage<dynamic>> _visitedPages = [];
+  final List<TrayPage<dynamic>> _leavingPages = [];
   final TrayPageRestorer? _pageRestorer;
   NavigatorState? _navigator;
   TrayLifecycle _lifecycle = TrayLifecycle.opening;
@@ -31,59 +32,42 @@ class TrayController extends ChangeNotifier {
   bool _routePopAuthorized = false;
   VoidCallback? _completePendingPop;
 
-  /// Navigation requested while a transition owns the surface. Each entry runs
-  /// once the current transition settles, in request order.
-  final List<({VoidCallback run, VoidCallback cancel})> _pendingNavigation = [];
-
   TrayPage<dynamic> get currentPage => _entries.last.page;
   TrayLifecycle get lifecycle => _lifecycle;
   bool get canPop => _entries.length > 1;
   TrayPageTransition? get transition => _transition;
   bool get isRestorable => _pageRestorer != null;
 
-  /// Whether this tray owns its navigator's current route and is settled, so a
-  /// page requested from outside the tray can be pushed into it.
+  /// Whether this tray owns its navigator's current route, so a page requested
+  /// from outside the tray can be pushed into it.
   @internal
   bool get isSurfaceReady =>
-      _lifecycle == TrayLifecycle.open &&
-      _route?.isCurrent == true &&
-      _transition == null;
+      _lifecycle == TrayLifecycle.open && _route?.isCurrent == true;
 
   @internal
   late final List<TrayPage<dynamic>> pages = UnmodifiableListView(
     _visitedPages,
   );
 
-  /// The pages the tray shows: the visited pages, plus the page leaving
-  /// during a transition when it already left the stack.
+  /// The pages the tray shows: the visited pages, plus any pages that left
+  /// the stack and are still fading out.
   @internal
-  List<TrayPage<dynamic>> get displayedPages {
-    final outgoing = _transition?.outgoing;
-    return [
-      ..._visitedPages,
-      if (outgoing != null && !_visitedPages.contains(outgoing)) outgoing,
-    ];
-  }
+  List<TrayPage<dynamic>> get displayedPages => [
+    ..._visitedPages,
+    for (final page in _leavingPages)
+      if (!_visitedPages.contains(page)) page,
+  ];
 
   Future<T?> push<T>(TrayPage<T> page) {
     _validatePage(page);
     if (identical(currentPage, page)) {
       return _entries.last.completer.future as Future<T?>;
     }
-    if (_transition != null) {
-      if (identical(_transition!.incoming, page)) {
-        return _entries.last.completer.future as Future<T?>;
-      }
-      final completer = Completer<T?>();
-      _pendingNavigation.add((
-        run: () => completer.complete(push<T>(page)),
-        cancel: () => completer.complete(null),
-      ));
-      return completer.future;
-    }
+    _flushPendingPop();
     final outgoing = currentPage;
     final entry = _TrayEntry<T>(page);
     _entries.add(entry);
+    _leavingPages.remove(page);
     if (!_visitedPages.contains(page)) {
       _visitedPages.add(page);
     }
@@ -115,9 +99,9 @@ class TrayController extends ChangeNotifier {
           .where((page) => page.viewId == viewId)
           .firstOrNull;
       if (existing != null) {
-        // The page belongs to the call that created it, so its result type is
-        // not known here. Narrow the value at this boundary.
-        return push<dynamic>(existing).then<T?>((value) => value as T?);
+        return _navigateToExisting<dynamic>(
+          existing,
+        ).then<T?>((value) => value as T?);
       }
     }
     return push<T>(
@@ -146,11 +130,6 @@ class TrayController extends ChangeNotifier {
     if (viewId != null && viewId.isEmpty) {
       throw ArgumentError.value(viewId, 'viewId', 'Must not be empty.');
     }
-    // A transition already owns the surface. Ignore repeated or competing
-    // taps until its incoming page has settled instead of stacking pages.
-    if (_transition != null) {
-      return;
-    }
     final existingPage = viewId == null
         ? _visitedPages
               .where(
@@ -168,8 +147,7 @@ class TrayController extends ChangeNotifier {
       return;
     }
     if (existingPage != null) {
-      if (identical(currentPage, existingPage)) return;
-      push<void>(existingPage);
+      _navigateToExisting<void>(existingPage);
       return;
     }
     push<void>(
@@ -182,6 +160,46 @@ class TrayController extends ChangeNotifier {
     );
   }
 
+  Future<T?> _navigateToExisting<T>(TrayPage<T> existingPage) {
+    final existingIndex = _entries.indexWhere(
+      (entry) => identical(entry.page, existingPage),
+    );
+    if (existingIndex < 0) {
+      return push<T>(existingPage);
+    }
+    if (existingIndex == _entries.length - 1) {
+      return _entries.last.completer.future as Future<T?>;
+    }
+    return _popBackTo<T>(existingIndex);
+  }
+
+  Future<T?> _popBackTo<T>(int targetIndex) {
+    _flushPendingPop();
+    final outgoing = currentPage;
+    final poppedEntries = <_TrayEntry<dynamic>>[];
+    while (_entries.length - 1 > targetIndex) {
+      final entry = _entries.removeLast();
+      poppedEntries.add(entry);
+      if (!_leavingPages.contains(entry.page)) {
+        _leavingPages.add(entry.page);
+      }
+    }
+    _completePendingPop = () {
+      for (final entry in poppedEntries) {
+        entry.complete(null);
+      }
+    };
+    final targetEntry = _entries[targetIndex];
+    _transition = TrayPageTransition(
+      id: _nextTransitionId++,
+      outgoing: outgoing,
+      incoming: targetEntry.page,
+      isPush: false,
+    );
+    notifyListeners();
+    return targetEntry.completer.future as Future<T?>;
+  }
+
   /// Returns to the previous view. At the root view this does nothing.
   void goBack() {
     if (canPop) {
@@ -190,18 +208,18 @@ class TrayController extends ChangeNotifier {
   }
 
   bool pop<T>([T? result]) {
-    if (_transition != null) {
-      _pendingNavigation.add((run: () => pop<T>(result), cancel: () {}));
-      return true;
-    }
     if (!canPop) {
       close(result);
       return true;
     }
 
+    _flushPendingPop();
     final outgoing = _entries.last.page;
     final incoming = _entries[_entries.length - 2].page;
     final entry = _entries.removeLast();
+    if (!_leavingPages.contains(outgoing)) {
+      _leavingPages.add(outgoing);
+    }
     // Like Navigator, the result is delivered only after the page has settled,
     // so callers can safely show dialogs or push routes right after awaiting.
     _completePendingPop = () => entry.complete(result);
@@ -261,9 +279,9 @@ class TrayController extends ChangeNotifier {
     _visitedPages
       ..clear()
       ..addAll(restoredPages);
+    _leavingPages.clear();
     _transition = null;
     _flushPendingPop();
-    _cancelPendingNavigation();
     if (notify) {
       notifyListeners();
     }
@@ -304,10 +322,10 @@ class TrayController extends ChangeNotifier {
       return;
     }
     _transition = null;
+    _leavingPages.clear();
     _pruneVisitedPages();
     notifyListeners();
     _flushPendingPop();
-    _runPendingNavigation();
   }
 
   /// Drops pages that left the stack and have no stable [TrayPage.viewId].
@@ -318,19 +336,6 @@ class TrayController extends ChangeNotifier {
           page.viewId == null &&
           !_entries.any((entry) => identical(entry.page, page)),
     );
-  }
-
-  void _runPendingNavigation() {
-    if (_transition != null || _pendingNavigation.isEmpty) return;
-    _pendingNavigation.removeAt(0).run();
-  }
-
-  void _cancelPendingNavigation() {
-    final pending = List.of(_pendingNavigation);
-    _pendingNavigation.clear();
-    for (final navigation in pending) {
-      navigation.cancel();
-    }
   }
 
   void _flushPendingPop() {
@@ -404,7 +409,6 @@ class TrayController extends ChangeNotifier {
   @internal
   void completeRoute([Object? result]) {
     _flushPendingPop();
-    _cancelPendingNavigation();
     while (_entries.length > 1) {
       _entries.removeLast().complete(null);
     }

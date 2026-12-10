@@ -12,9 +12,8 @@ import 'tray_route.dart';
 ///
 /// The returned future completes with the value passed to `context.tray.pop`,
 /// or with `null` when the tray is dismissed. A call that cannot be honored
-/// completes with `null` right away: the tray is still opening or closing,
-/// another route covers it, or it is moving between pages. Use showTray when
-/// a new tray must be created.
+/// completes with `null` right away: the tray is still opening or closing, or
+/// another route covers it. Use showTray when a new tray must be created.
 extension TrayOpenContext on BuildContext {
   Future<T?> openTray<T>({
     required TrayPageBuilder builder,
@@ -44,8 +43,7 @@ extension TrayOpenContext on BuildContext {
     assert(() {
       debugPrint(
         'dynamic_tray: openTray was ignored because the tray on this navigator '
-        'is not ready (still opening or closing, another route on top, or a '
-        'page transition in progress).',
+        'is not ready (still opening or closing, or another route on top).',
       );
       return true;
     }());

@@ -12,7 +12,7 @@ dependencies:
   flutter:
     sdk: flutter
   material_ui: ^1.1.1
-  motor: ^1.1.0
+  motor: ^2.0.0
 
 dev_dependencies:
   flutter_test:

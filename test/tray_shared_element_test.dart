@@ -34,10 +34,10 @@ void main() {
                     context: context,
                     page: TrayPage(builder: (_) => const _SharedRootPage()),
                     motionTheme: TrayMotionTheme(
-                      route: Motion.none(),
-                      geometry: Motion.none(),
+                      route: Motion.instant(),
+                      geometry: Motion.instant(),
                       effects: Motion.linear(const Duration(seconds: 1)),
-                      interactive: Motion.none(),
+                      interactive: Motion.instant(),
                     ),
                   );
                 },
@@ -80,10 +80,10 @@ void main() {
                       builder: (_) => const _SharedRootPage(matching: false),
                     ),
                     motionTheme: TrayMotionTheme(
-                      route: Motion.none(),
-                      geometry: Motion.none(),
+                      route: Motion.instant(),
+                      geometry: Motion.instant(),
                       effects: Motion.linear(const Duration(seconds: 1)),
-                      interactive: Motion.none(),
+                      interactive: Motion.instant(),
                     ),
                   );
                 },
@@ -125,10 +125,10 @@ void main() {
                           const _SharedRootPage(dismissAfterPop: false),
                     ),
                     motionTheme: TrayMotionTheme(
-                      route: Motion.none(),
-                      geometry: Motion.none(),
+                      route: Motion.instant(),
+                      geometry: Motion.instant(),
                       effects: Motion.linear(const Duration(seconds: 1)),
-                      interactive: Motion.none(),
+                      interactive: Motion.instant(),
                     ),
                   );
                 },

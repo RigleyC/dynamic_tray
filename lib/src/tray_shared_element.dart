@@ -156,6 +156,8 @@ class TraySharedElementRegistry extends ChangeNotifier {
   // because the incoming page grows and scales while the flight runs.
   final Map<Object, Rect> _outgoingRects = {};
   final Map<Object, Rect> _lastIncomingRects = {};
+  final Map<Object, Rect> _activeFlightRects = {};
+  final Map<Object, Rect> _interruptedFlightRects = {};
   int? _snapshotTransitionId;
   bool _notifyScheduled = false;
   bool _disposed = false;
@@ -281,7 +283,8 @@ class TraySharedElementRegistry extends ChangeNotifier {
   }
 
   /// Reads the outgoing rects. Call it as the transition starts, before a frame
-  /// moves the outgoing page, so the flight starts from the page's resting bounds.
+  /// moves the outgoing page, so the flight starts from the page's resting bounds
+  /// or from an active flight's live position if interrupting another transition.
   /// The read repeats until the outgoing page has registered, because a page
   /// pushed in the same frame it is laid out registers after the push.
   void beginTransition(TrayPageTransition transition) {
@@ -292,6 +295,12 @@ class TraySharedElementRegistry extends ChangeNotifier {
       _snapshotTransitionId = transition.id;
       _outgoingRects.clear();
       _lastIncomingRects.clear();
+      _interruptedFlightRects.clear();
+      for (final entry in _activeFlightRects.entries) {
+        _interruptedFlightRects[entry.key] =
+            _liveFlightRectFor(entry.key) ?? entry.value;
+      }
+      _activeFlightRects.clear();
     }
     if (_outgoingRects.isNotEmpty) {
       return;
@@ -304,11 +313,46 @@ class TraySharedElementRegistry extends ChangeNotifier {
       if (entry.value.isEmpty) {
         continue;
       }
-      final rect = entry.value.first.rect;
+      final rect =
+          _interruptedFlightRects[entry.key] ?? entry.value.first.rect;
       if (rect != null) {
         _outgoingRects[entry.key] = rect;
       }
     }
+  }
+
+  void recordFlightRect(int transitionId, Object tag, Rect rect) {
+    if (_disposed || _snapshotTransitionId != transitionId) {
+      return;
+    }
+    _activeFlightRects[tag] = rect;
+  }
+
+  void endTransition() {
+    if (_disposed) {
+      return;
+    }
+    _snapshotTransitionId = null;
+    _outgoingRects.clear();
+    _lastIncomingRects.clear();
+    _activeFlightRects.clear();
+    _interruptedFlightRects.clear();
+  }
+
+  Rect? _liveFlightRectFor(Object tag) {
+    final renderObject = _contentKeys[tag]?.currentContext?.findRenderObject();
+    if (renderObject is! RenderBox ||
+        !renderObject.attached ||
+        !renderObject.hasSize) {
+      return null;
+    }
+    for (final pageRecords in _records.values) {
+      final records = pageRecords[tag];
+      if (records != null && records.isNotEmpty) {
+        return records.first.measure(renderObject);
+      }
+    }
+    return null;
   }
 
   List<TraySharedElementMatch> matches(TrayPageTransition transition) {
@@ -375,6 +419,8 @@ class TraySharedElementRegistry extends ChangeNotifier {
     _records.clear();
     _outgoingRects.clear();
     _lastIncomingRects.clear();
+    _activeFlightRects.clear();
+    _interruptedFlightRects.clear();
     super.dispose();
   }
 

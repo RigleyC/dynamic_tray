@@ -61,11 +61,45 @@ class _RenderTrayScrollBody extends RenderProxyBox {
   _RenderTrayScrollBody(this._maxHeight);
 
   double _maxHeight;
+  bool? _cachedNeedsBoundedHeight;
 
   set maxHeight(double value) {
     if (value == _maxHeight) return;
     _maxHeight = value;
-    markNeedsLayout();
+    // maxHeight does not alter child structure, so keep the cached result.
+    super.markNeedsLayout();
+  }
+
+  @override
+  void adoptChild(RenderObject child) {
+    _cachedNeedsBoundedHeight = null;
+    super.adoptChild(child);
+  }
+
+  @override
+  void dropChild(RenderObject child) {
+    _cachedNeedsBoundedHeight = null;
+    super.dropChild(child);
+  }
+
+  @override
+  void markNeedsLayout() {
+    _cachedNeedsBoundedHeight = null;
+    super.markNeedsLayout();
+  }
+
+  BoxConstraints _childConstraints(
+    BoxConstraints constraints,
+    RenderObject child,
+  ) {
+    final needsBounded = _cachedNeedsBoundedHeight ??= _needsBoundedHeight(
+      child,
+    );
+    return needsBounded
+        ? constraints.copyWith(
+            maxHeight: math.min(constraints.maxHeight, _maxHeight),
+          )
+        : constraints;
   }
 
   @override
@@ -75,12 +109,7 @@ class _RenderTrayScrollBody extends RenderProxyBox {
       size = constraints.smallest;
       return;
     }
-    final childConstraints = _needsBoundedHeight(child)
-        ? constraints.copyWith(
-            maxHeight: math.min(constraints.maxHeight, _maxHeight),
-          )
-        : constraints;
-    child.layout(childConstraints, parentUsesSize: true);
+    child.layout(_childConstraints(constraints, child), parentUsesSize: true);
     size = constraints.constrain(child.size);
   }
 
@@ -88,7 +117,9 @@ class _RenderTrayScrollBody extends RenderProxyBox {
   Size computeDryLayout(BoxConstraints constraints) {
     final child = this.child;
     if (child == null) return constraints.smallest;
-    return constraints.constrain(child.getDryLayout(constraints));
+    return constraints.constrain(
+      child.getDryLayout(_childConstraints(constraints, child)),
+    );
   }
 
   /// Whether the page holds something that cannot lay out with an unbounded

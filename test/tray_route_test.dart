@@ -358,6 +358,97 @@ void main() {
 
     expect(_probeTray, isNotNull);
   });
+
+  testWidgets('tap during an active transition starts the next view right away', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) {
+            return Scaffold(
+              body: ElevatedButton(
+                onPressed: () {
+                  showTray<void>(
+                    context: context,
+                    motionTheme: TrayMotionTheme.expo(),
+                    page: TrayPage(
+                      builder: (_) => const _InterruptibleRootPage(),
+                    ),
+                  );
+                },
+                child: const Text('Open'),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Open details'));
+    for (var i = 0; i < 3; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(find.text('Details'), findsOneWidget);
+
+    await tester.tap(find.text('Choose category'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(find.text('Category'), findsOneWidget);
+
+    _reopenController!.close();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('tap after going back during a transition opens the next view', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) {
+            return Scaffold(
+              body: ElevatedButton(
+                onPressed: () {
+                  showTray<void>(
+                    context: context,
+                    motionTheme: TrayMotionTheme.expo(),
+                    page: TrayPage(
+                      builder: (_) => const _InterruptibleRootPage(),
+                    ),
+                  );
+                },
+                child: const Text('Open'),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Open details'));
+    await tester.pumpAndSettle();
+
+    _reopenController!.goBack();
+    for (var i = 0; i < 3; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(find.text('Root'), findsOneWidget);
+
+    await tester.tap(find.text('Open details'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(find.text('Details'), findsOneWidget);
+
+    _reopenController!.close();
+    await tester.pumpAndSettle();
+  });
 }
 
 var _statefulRootInstances = 0;
@@ -531,5 +622,63 @@ class _StatefulRootPageState extends State<_StatefulRootPage> {
   @override
   Widget build(BuildContext context) {
     return const SizedBox.shrink();
+  }
+}
+
+class _InterruptibleRootPage extends StatelessWidget {
+  const _InterruptibleRootPage();
+
+  @override
+  Widget build(BuildContext context) {
+    _reopenController = context.tray;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text('Root'),
+        FilledButton(
+          onPressed: () => context.tray.setView(
+            viewId: 'details',
+            builder: (_) => const _InterruptibleDetailsPage(),
+          ),
+          child: const Text('Open details'),
+        ),
+      ],
+    );
+  }
+}
+
+class _InterruptibleDetailsPage extends StatelessWidget {
+  const _InterruptibleDetailsPage();
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text('Details'),
+        OutlinedButton(
+          onPressed: () => context.tray.setView(
+            viewId: 'category',
+            builder: (_) => const _InterruptibleCategoryPage(),
+          ),
+          child: const Text('Choose category'),
+        ),
+        for (var line = 0; line < 6; line++) Text('Line $line'),
+      ],
+    );
+  }
+}
+
+class _InterruptibleCategoryPage extends StatelessWidget {
+  const _InterruptibleCategoryPage();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [Text('Category')],
+    );
   }
 }

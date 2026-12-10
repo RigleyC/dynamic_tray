@@ -55,6 +55,32 @@ void main() {
     expect(popTransition.isPush, isFalse);
   });
 
+  test('interrupts an active transition immediately', () async {
+    final root = page<void>('root');
+    final first = page<String>('first');
+    final second = page<void>('second');
+    final controller = TrayController(initialPage: root);
+
+    final firstResult = controller.push<String>(first);
+    expect(controller.currentPage, same(first));
+
+    // Popping before the push settles immediately starts the back transition.
+    controller.pop('early');
+    expect(controller.currentPage, same(root));
+    expect(controller.transition?.outgoing, same(first));
+    expect(controller.transition?.incoming, same(root));
+    expect(controller.transition?.isPush, isFalse);
+
+    // Pushing another page before the pop settles completes the pop result
+    // and starts the new forward transition right away.
+    controller.push<void>(second);
+    expect(await firstResult, 'early');
+    expect(controller.currentPage, same(second));
+    expect(controller.transition?.outgoing, same(root));
+    expect(controller.transition?.incoming, same(second));
+    expect(controller.transition?.isPush, isTrue);
+  });
+
   test('serializes and restores a page stack through stable IDs', () {
     TrayPage<dynamic> restorePage(String id, Object? arguments) {
       return TrayPage<dynamic>(
